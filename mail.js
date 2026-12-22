@@ -117,10 +117,21 @@ const ReceiptMail = (() => {
     const unclear='Kein eindeutiger Entwurf. Bitte „Entwürfe“ und „Gesendet“ prüfen. Kein erneuter Versand.';
     if(!src.conversationId || !src.subject || !src.conversationIndex || !src.hasAttachments) halt(unclear+' (Original)');
     const filter=encodeURIComponent("conversationId eq '"+src.conversationId.replaceAll("'","''")+"'");
-    const list=await graph('GET','/messages?$filter='+filter+'&$select=id,parentFolderId,isDraft&$top=3');
-    if(list['@odata.nextLink'] || !Array.isArray(list.value) || list.value.length!==2 ||
-       !list.value.some(x=>x.id===src.id)) halt(unclear+' (Verlauf)');
-    const candidate=list.value.find(x=>x.id && x.id!==src.id);
+    const list=await graph('GET','/messages?$filter='+filter+'&$select=id,parentFolderId,isDraft,internetMessageId,conversationIndex&$top=10');
+    if(list['@odata.nextLink'] || !Array.isArray(list.value) || list.value.length!==2)
+      halt(unclear+' (Verlauf '+(list.value?.length??'?')+(list['@odata.nextLink']?'+':'')+')');
+    const original=list.value.find(x=>x.isDraft===false && x.internetMessageId===src.internetMessageId &&
+      x.conversationIndex===src.conversationIndex && x.parentFolderId===src.parentFolderId);
+    if(!original?.id) halt(unclear+' (Original im Verlauf)');
+    if(original.id!==src.id) {
+      // Lookup by a mutable id and listing with ImmutableId may yield different ids.
+      // Prove it is the very same message via its private reservation and change key.
+      const linked=await graph('GET',path(original.id)+select+extended);
+      const state=stateOf(src);
+      if(!src.changeKey || linked.changeKey!==src.changeKey || linked.internetMessageId!==src.internetMessageId ||
+         !state?.key || stateOf(linked)?.key!==state.key) halt(unclear+' (Original-ID)');
+    }
+    const candidate=list.value.find(x=>x.id && x.id!==original.id);
     if(!candidate?.isDraft || candidate.parentFolderId!==f.drafts) halt(unclear+' (Ordner)');
     const d=await graph('GET',path(candidate.id)+envelope);
     if(!d.isDraft || d.id!==candidate.id || d.parentFolderId!==f.drafts || !d['@odata.etag'] ||
@@ -137,12 +148,39 @@ const ReceiptMail = (() => {
     await verifyFiles(graph,src,await files(graph,src),d,true);
     return d;
   }
+  // In test mode only, surface validation outcomes without showing identifiers or mail contents.
+  async function diagnoseMatch(graph,m,f,sender,target) {
+    const filter=encodeURIComponent("conversationId eq '"+m.conversationId.replaceAll("'","''")+"'");
+    const list=await graph('GET','/messages?$filter='+filter+'&$select=id,parentFolderId,isDraft,internetMessageId,conversationIndex&$top=10');
+    const rows=list.value || [];
+    const originals=rows.filter(x=>x.internetMessageId===m.internetMessageId);
+    const drafts=rows.filter(x=>x.isDraft);
+    const info=['Verlauf '+rows.length,'Original '+originals.length,'ID '+Number(rows.some(x=>x.id===m.id)),'Entwurf '+drafts.length];
+    if(drafts.length===1) {
+      const d=await graph('GET',path(drafts[0].id)+envelope);
+      info.push('Ziel '+Number(correctEnvelope(d,sender,target)),'Ordner '+Number(d.parentFolderId===f.drafts));
+      const a=atob(m.conversationIndex||''),b=atob(d.conversationIndex||'');
+      info.push('Index '+[a.length,b.length,Number(b.startsWith(a))].join('/'));
+      info.push('Zeit '+Math.round(Math.abs(Date.parse(d.createdDateTime)-Date.parse(d.lastModifiedDateTime))/1000));
+      try{await verifyFiles(graph,m,await files(graph,m),d,true);info.push('Dateien OK');}
+      catch(e){info.push('Dateien '+(e.status||e.safeText?.slice(0,12)||'?'))}
+    }
+    return info.join(' · ');
+  }
   async function diagnose(graph,f,restId,mid,sender,target) {
     const m=await graph('GET',path(restId)+select+extended);
     if(!m.id || !mid || m.internetMessageId!==mid || !m['@odata.etag']) throw Error('identity');
     const state=stateOf(m);
     if(state?.step==='reserved' || state?.step==='prepared') {
-      const match=await findDraft(graph,m,f,sender,target);
+      let match;
+      try {match=await findDraft(graph,m,f,sender,target);}
+      catch(error) {
+        if(error.safeText && !error.safeText.startsWith('Anlagen weichen ab')) {
+          const info=await diagnoseMatch(graph,m,f,sender,target);
+          halt('Nur Test (5.1) · '+info);
+        }
+        throw error;
+      }
       if(state.draft && (match.id!==state.draft || match['@odata.etag']!==state.tag)) halt('Entwurf wurde geändert. Nichts gesendet.');
       return 'Entwurf, Empfänger und Dateiinhalte stimmen überein. Testmodus, nichts gesendet. (5)';
     }

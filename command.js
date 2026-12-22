@@ -95,7 +95,7 @@
       const explanation = e.safeText || (e.message === 'account' ? 'Dieses Postfach ist nicht freigegeben oder die Anmeldung passt nicht zur ausgewählten E-Mail.' :
         e.message === 'naa' ? 'Diese Outlook-Version unterstützt die Firmenanmeldung für das Add-in nicht.' : stage);
       const detail=[e.which,e.status,e.code && typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:null,e.message==='identity'?'ID':null].filter(Boolean).join(' ');
-      await notify(item,(explanation+' (5'+(detail?' · '+detail:'')+')').slice(0,148),true);
+      await notify(item,(explanation+' (5.1'+(detail?' · '+detail:'')+')').slice(0,148),true);
     } finally {busy=false;event.completed();}
   }
   window.forwardReceipt = forwardReceipt;
