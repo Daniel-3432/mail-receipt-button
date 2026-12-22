@@ -67,14 +67,17 @@
       const mid = item.internetMessageId;
       const stillSelected = () => box.item?.itemId === originalId && normalize(box.userProfile.emailAddress) === sender;
       const {graph, target} = await connect(box, sender);
-      stage = 'Verbindung oder Archiv konnte nicht geprüft werden. Keine Weiterleitung gestartet.';
+      stage = 'Ordnerprüfung fehlgeschlagen.';
       const folders = await ReceiptMail.folders(graph);
-      const flag = await fetch('release.json?v=' + Math.floor(Date.now()/30000),
+      stage = 'Konfiguration nicht geladen.';
+      const flag = await fetch(new URL('release.json', document.baseURI).href+'?v=' + Math.floor(Date.now()/30000),
         {cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:AbortSignal.timeout(10000)});
-      if (!flag.ok) throw Error('release');
+      if (!flag.ok) throw Object.assign(Error('release'),{status:flag.status});
       const release = await flag.json();
       if (release.version !== 1 || release.enabled !== true) {
-        return await notify(item,'Verbindung und Archiv geprüft. Im Einrichtungsmodus wird keine E-Mail gesendet.');
+        stage = 'Nachricht oder Anlagen nicht abrufbar.';
+        const count=await ReceiptMail.checkSelected(graph,restId,mid);
+        return await notify(item,'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (2)');
       }
       if (!stillSelected()) return;
       stage = 'Verarbeitung unterbrochen. Prüfe „Gesendet“ und „Entwürfe“ vor einer manuellen Weiterleitung.';
@@ -85,7 +88,8 @@
     } catch(e) {
       const explanation = e.message === 'account' ? 'Dieses Postfach ist nicht freigegeben oder die Anmeldung passt nicht zur ausgewählten E-Mail.' :
         e.message === 'naa' ? 'Diese Outlook-Version unterstützt die Firmenanmeldung für das Add-in nicht.' : stage;
-      await notify(item,explanation,true);
+      const detail=[e.which,e.status,e.code && typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:null,e.message==='identity'?'ID':null].filter(Boolean).join(' ');
+      await notify(item,(explanation+' (2'+(detail?' · '+detail:'')+')').slice(0,148),true);
     } finally {busy=false;event.completed();}
   }
   window.forwardReceipt = forwardReceipt;

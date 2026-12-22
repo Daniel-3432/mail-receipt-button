@@ -22,7 +22,11 @@ const ReceiptMail = (() => {
         method,headers,body:body===undefined?undefined:JSON.stringify(body),
         credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(15000)
       });
-      if (!response.ok) throw Object.assign(Error('http'),{status:response.status});
+      if (!response.ok) {
+        const problem=await response.json().catch(()=>({}));
+        const code=String(problem?.error?.code||'').replace(/[^a-zA-Z0-9_]/g,'').slice(0,34);
+        throw Object.assign(Error('http'),{status:response.status,code});
+      }
       if (method==='POST' && route.endsWith('/send')) {
         if (response.status!==202) throw Error('unexpected status');
         return;
@@ -32,12 +36,18 @@ const ReceiptMail = (() => {
   }
   async function folders(graph) {
     const names = ['archive','sentitems','drafts','outbox','deleteditems','junkemail'];
-    const pairs = await Promise.all(names.map(async name=>{
-      const f=await graph('GET','/mailFolders/'+name+'?$select=id');
-      if(!f.id) throw Error('folder');
-      return [name,f.id];
-    }));
-    return Object.fromEntries(pairs);
+    const result={};
+    // Keep headroom under Exchange's limit of four in-flight requests per mailbox.
+    for(let i=0;i<names.length;i+=2) {
+      await Promise.all(names.slice(i,i+2).map(async name=>{
+        try {
+          const f=await graph('GET','/mailFolders/'+name+'?$select=id');
+          if(!f.id) throw Error('folder');
+          result[name]=f.id;
+        }catch(e){ throw Object.assign(Error('folder'),{which:name,status:e.status,code:e.code}); }
+      }));
+    }
+    return result;
   }
   function stateOf(message) {
     const val=message.singleValueExtendedProperties?.find(p=>p.id.toLowerCase()===prop.toLowerCase())?.value;
@@ -64,6 +74,12 @@ const ReceiptMail = (() => {
     });
     if(m.hasAttachments && !list.length) halt('Anlagen fehlen. Bitte die Nachricht und den Entwurf prüfen.');
     return list.sort();
+  }
+  async function checkSelected(graph,restId,mid) {
+    const m=await graph('GET',path(restId)+select+extended);
+    if(!m.id || !mid || m.internetMessageId!==mid || !m['@odata.etag']) throw Error('identity');
+    const attachments=await files(graph,m);
+    return attachments.length;
   }
   async function forward({graph,folders:f,restId,mid,sender,target,stillSelected,sleep=pause}) {
     let fail = 'Prüfung fehlgeschlagen. Es wurde keine Weiterleitung gestartet.';
@@ -154,6 +170,6 @@ const ReceiptMail = (() => {
       return ok('An die Buchhaltung weitergeleitet und archiviert.');
     } catch(e) { return stop(e.safeText || fail); }
   }
-  return {client,folders,forward};
+  return {client,folders,checkSelected,forward};
 })();
 if(typeof module!=='undefined' && module.exports) module.exports=ReceiptMail;
