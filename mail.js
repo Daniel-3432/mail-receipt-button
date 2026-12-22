@@ -1,10 +1,11 @@
 'use strict';
 // Dedicated, user-delegated /me requests. Never fetch message bodies or attachment bytes.
 const ReceiptMail = (() => {
-  const prop = 'String {7120241f-5544-4e4f-9f57-30bc40cf5ab3} Name ReceiptForwardV1';
-  const select = '?$select=id,parentFolderId,isDraft,internetMessageId,changeKey,hasAttachments';
-  const extended = '&$expand=singleValueExtendedProperties($filter=' +
-    encodeURIComponent("id eq '" + prop + "'") + ')';
+  // Open extensions can be created on an existing, received message.
+  // Reserve exactly one name per message, never a new named property per click.
+  const extensionName='io.github.daniel3432.ReceiptForward';
+  const select='?$select=id,parentFolderId,isDraft,internetMessageId,changeKey,hasAttachments,isRead';
+  const extended="&$expand=extensions($filter="+encodeURIComponent("id eq '"+extensionName+"'")+")";
   const envelope = '?$select=id,isDraft,from,sender,toRecipients,ccRecipients,bccRecipients,parentFolderId,sentDateTime,hasAttachments';
   const path = id => '/messages/' + encodeURIComponent(id);
   const pause = n => new Promise(resolve => setTimeout(resolve, n));
@@ -31,6 +32,7 @@ const ReceiptMail = (() => {
         if (response.status!==202) throw Error('unexpected status');
         return;
       }
+      if (method==='PATCH' && response.status===204) return;
       return response.json();
     };
   }
@@ -50,8 +52,11 @@ const ReceiptMail = (() => {
     return result;
   }
   function stateOf(message) {
-    const val=message.singleValueExtendedProperties?.find(p=>p.id.toLowerCase()===prop.toLowerCase())?.value;
-    if(val===undefined) return null;
+    const marker=message.extensions?.find(p=>p.extensionName?.toLowerCase()===extensionName.toLowerCase() ||
+      (p.id||'').toLowerCase().endsWith('.'+extensionName.toLowerCase()));
+    if(!marker) return null;
+    const val=marker.receiptStatus;
+    if(typeof val!=='string') throw Error('state');
     const s=JSON.parse(val);
     if(!s?.key || !['reserved','sending','sent'].includes(s.step) ||
        (s.step!=='reserved' && !s.draft)) throw Error('state');
@@ -78,6 +83,7 @@ const ReceiptMail = (() => {
   async function checkSelected(graph,restId,mid) {
     const m=await graph('GET',path(restId)+select+extended);
     if(!m.id || !mid || m.internetMessageId!==mid || !m['@odata.etag']) throw Error('identity');
+    stateOf(m);
     const attachments=await files(graph,m);
     return attachments.length;
   }
@@ -97,12 +103,17 @@ const ReceiptMail = (() => {
       };
       guard(src);
       let state=stateOf(src);
-      const save = async (value,read=false) => {
-        const tag=src['@odata.etag'];
-        if(!tag) throw Error('missing tag');
-        const update={singleValueExtendedProperties:[{id:prop,value:JSON.stringify(value)}]};
-        if(read) update.isRead=true;
-        await graph('PATCH',path(srcId),update,tag);
+      const save = async value => {
+        const marker={ '@odata.type':'microsoft.graph.openTypeExtension',extensionName,
+          receiptStatus:JSON.stringify(value) };
+        if(!state) {
+          if(value.step!=='reserved') throw Error('reservation');
+          // POST creates this name once. Never replace a reservation on conflict.
+          await graph('POST',path(srcId)+'/extensions',marker);
+        } else {
+          if(value.key!==state.key) throw Error('reservation');
+          await graph('PATCH',path(srcId)+'/extensions/'+extensionName,marker);
+        }
         src=await load(srcId);
         guard(src);
         const actual=stateOf(src);
@@ -114,7 +125,7 @@ const ReceiptMail = (() => {
         const previous=stateOf(src);
         if(previous?.key!==state.key || previous.step!==state.step || previous.draft!==state.draft) throw Error('reservation');
       };
-      if(state?.step==='sent' && src.parentFolderId===f.archive) return ok('Diese E-Mail wurde bereits weitergeleitet und archiviert.');
+      if(state?.step==='sent' && src.parentFolderId===f.archive && src.isRead===true) return ok('Diese E-Mail wurde bereits weitergeleitet und archiviert.');
       if(state?.step==='reserved') return stop('Diese Nachricht wird bereits bearbeitet. Bei einer Unterbrechung „Entwürfe“ prüfen.');
       if(!state) {
         const attachments=await files(graph,src);
@@ -160,15 +171,25 @@ const ReceiptMail = (() => {
         if(!confirmed) return stop(uncertain);
         fail='Weitergeleitet. Die Ablage ist noch offen. Nochmals klicken, um nur die Ablage zu wiederholen.';
         await refresh();
-        await save({...state,step:'sent'},true);
+        await save({...state,step:'sent'});
       }
       fail='Bereits gesendet. Archivierung fehlgeschlagen. Erneut klicken, um nur die Ablage nachzuholen.';
+      if(state.step!=='sent') throw Error('unconfirmed');
+      if(src.isRead!==true) {
+        if(!src['@odata.etag']) throw Error('missing tag');
+        await graph('PATCH',path(srcId),{isRead:true},src['@odata.etag']);
+        await refresh();
+        if(src.isRead!==true) throw Error('read');
+      }
       if(src.parentFolderId!==f.archive) {
         const moved=await graph('POST',path(srcId)+'/move',{destinationId:f.archive});
         if(moved.parentFolderId!==f.archive || moved.isRead!==true) return stop('Gesendet. Bitte Ablage und Lesestatus im Archiv prüfen.');
       }
       return ok('An die Buchhaltung weitergeleitet und archiviert.');
-    } catch(e) { return stop(e.safeText || fail); }
+    } catch(e) {
+      const code=typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:e.status;
+      return stop((e.safeText || (fail+(code?' ('+code+')':''))).slice(0,148));
+    }
   }
   return {client,folders,checkSelected,forward};
 })();

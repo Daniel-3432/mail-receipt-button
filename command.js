@@ -33,10 +33,11 @@
     if (!auth.accessToken || normalize(auth.account?.tenantId || auth.tenantId) !== tenant) throw Error('account');
     const graph = ReceiptMail.client(auth.accessToken);
     const me = await graph('GET','?$select=id,mail,userPrincipalName');
+    const accountKey=await digest(normalize(me.id) + '|' + sender);
     if (normalize(me.mail || me.userPrincipalName) !== sender ||
-        !users.has(await digest(normalize(me.id) + '|' + sender)) ||
+        !users.has(accountKey) ||
         normalize(mailbox.userProfile.emailAddress) !== sender) throw Error('account');
-    return {graph,target};
+    return {graph,target,slot:[...users].indexOf(accountKey)+1};
   }
   async function notify(item, message, error = false, persistent = false) {
     if (!item?.notificationMessages) return;
@@ -76,13 +77,13 @@
       if (!flag.ok) throw Object.assign(Error('release'),{status:flag.status});
       const release = await flag.json();
       stage = 'Anmeldung fehlgeschlagen. Prüfe das Microsoft-365-Konto und die App-Berechtigungen.';
-      const {graph, target} = await connect(box, sender);
+      const {graph, target,slot} = await connect(box, sender);
       stage = 'Ordnerprüfung fehlgeschlagen.';
       const folders = await ReceiptMail.folders(graph);
-      if (release.version !== 3 || release.enabled !== true) {
+      if (release.version !== 4 || release.enabled !== true || !Array.isArray(release.accounts) || !release.accounts.includes(slot)) {
         stage = 'Nachricht oder Anlagen nicht abrufbar.';
         const count=await ReceiptMail.checkSelected(graph,restId,mid);
-        return await notify(item,'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (3)',false,true);
+        return await notify(item,'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (4)',false,true);
       }
       if (!stillSelected()) return await notify(item,'Die Auswahl wurde geändert. Nichts gesendet.',true);
       stage = 'Verarbeitung unterbrochen. Prüfe „Gesendet“ und „Entwürfe“ vor einer manuellen Weiterleitung.';
@@ -94,7 +95,7 @@
       const explanation = e.message === 'account' ? 'Dieses Postfach ist nicht freigegeben oder die Anmeldung passt nicht zur ausgewählten E-Mail.' :
         e.message === 'naa' ? 'Diese Outlook-Version unterstützt die Firmenanmeldung für das Add-in nicht.' : stage;
       const detail=[e.which,e.status,e.code && typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:null,e.message==='identity'?'ID':null].filter(Boolean).join(' ');
-      await notify(item,(explanation+' (3'+(detail?' · '+detail:'')+')').slice(0,148),true);
+      await notify(item,(explanation+' (4'+(detail?' · '+detail:'')+')').slice(0,148),true);
     } finally {busy=false;event.completed();}
   }
   window.forwardReceipt = forwardReceipt;
