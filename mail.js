@@ -1,12 +1,12 @@
 'use strict';
-// Dedicated, user-delegated /me requests. Never fetch message bodies or attachment bytes.
+// Dedicated, user-delegated /me requests. No message bodies. Compare file contents in memory when Outlook sizes differ or a draft is unlinked.
 const ReceiptMail = (() => {
   // Open extensions can be created on an existing, received message.
-  // Reserve exactly one name per message, never a new named property per click.
+  // Only fixed names for the reservation and its optional recovery, never a new name per click.
   const extensionName='io.github.daniel3432.ReceiptForward';
-  const select='?$select=id,parentFolderId,isDraft,internetMessageId,changeKey,hasAttachments,isRead';
+  const select='?$select=id,parentFolderId,isDraft,internetMessageId,changeKey,hasAttachments,isRead,conversationId,conversationIndex,subject,lastModifiedDateTime';
   const extended="&$expand=extensions($filter="+encodeURIComponent("id eq '"+extensionName+"'")+")";
-  const envelope = '?$select=id,isDraft,from,sender,toRecipients,ccRecipients,bccRecipients,parentFolderId,sentDateTime,hasAttachments';
+  const envelope = '?$select=id,isDraft,from,sender,toRecipients,ccRecipients,bccRecipients,parentFolderId,sentDateTime,hasAttachments,conversationId,conversationIndex,subject,createdDateTime,lastModifiedDateTime';
   const path = id => '/messages/' + encodeURIComponent(id);
   const pause = n => new Promise(resolve => setTimeout(resolve, n));
   const ok = text => ({text,error:false});
@@ -15,8 +15,9 @@ const ReceiptMail = (() => {
   const halt = text => {throw Object.assign(Error('stop'),{safeText:text});};
   function client(token) {
     return async (method, route, body, etag) => {
-      if (!/^(?:\?\$select=|\/messages\/|\/mailFolders\/)/.test(route)) throw Error('route');
-      const headers = {Authorization:'Bearer '+token,Prefer:'IdType="ImmutableId"',Accept:'application/json'};
+      if (!/^(?:\?\$select=|\/messages\/|\/mailFolders\/)/.test(route) && !(method==='GET' && route.startsWith('/messages?$filter=conversationId%20eq%20'))) throw Error('route');
+      const raw=method==='GET' && /^\/messages\/[^/?]+\/attachments\/[^/?]+\/\$value$/.test(route);
+      const headers = {Authorization:'Bearer '+token,Prefer:'IdType="ImmutableId"',Accept:raw?'*/*':'application/json'};
       if (body !== undefined) headers['Content-Type']='application/json';
       if (etag) headers['If-Match']=etag;
       const response=await fetch('https://graph.microsoft.com/v1.0/me'+route,{
@@ -27,6 +28,12 @@ const ReceiptMail = (() => {
         const problem=await response.json().catch(()=>({}));
         const code=String(problem?.error?.code||'').replace(/[^a-zA-Z0-9_]/g,'').slice(0,34);
         throw Object.assign(Error('http'),{status:response.status,code});
+      }
+      if (raw) {
+        if(response.status!==200) throw Error('attachment');
+        const bytes=await response.arrayBuffer();
+        if (!bytes.byteLength) throw Error('attachment');
+        return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).join('.');
       }
       if (method==='POST' && route.endsWith('/send')) {
         if (response.status!==202) throw Error('unexpected status');
@@ -58,8 +65,8 @@ const ReceiptMail = (() => {
     const val=marker.receiptStatus;
     if(typeof val!=='string') throw Error('state');
     const s=JSON.parse(val);
-    if(!s?.key || !['reserved','sending','sent'].includes(s.step) ||
-       (s.step!=='reserved' && !s.draft)) throw Error('state');
+    if(!s?.key || !['reserved','prepared','sending','sent'].includes(s.step) ||
+       (s.step!=='reserved' && !s.draft) || (s.step==='prepared' && !s.tag)) throw Error('state');
     return s;
   }
   function correctEnvelope(m,sender,target) {
@@ -71,14 +78,76 @@ const ReceiptMail = (() => {
   }
   async function files(graph,m) {
     if(m.hasAttachments===false) return [];
-    const result=await graph('GET',path(m.id)+'/attachments?$select=name,size,isInline&$top=100');
+    const result=await graph('GET',path(m.id)+'/attachments?$select=id,name,size,isInline&$top=100');
     if(!Array.isArray(result.value)||result['@odata.nextLink']) halt('Anlagen nicht vollständig prüfbar. Bitte den Entwurf manuell prüfen.');
     const list=result.value.filter(a=>a.isInline!==true).map(a=>{
-      if(!a.name || typeof a.size!=='number') halt('Anlagen nicht eindeutig. Bitte den Entwurf manuell prüfen.');
-      return JSON.stringify([a.name,a.size]);
+      if(typeof a.name!=='string' || !a.name || !Number.isSafeInteger(a.size) || a.size<0) halt('Anlagen nicht eindeutig. Bitte den Entwurf manuell prüfen.');
+      return {id:a.id,name:a.name,size:a.size,type:a['@odata.type']};
     });
     if(m.hasAttachments && !list.length) halt('Anlagen fehlen. Bitte die Nachricht und den Entwurf prüfen.');
-    return list.sort();
+    return list;
+  }
+  // A Graph attachment size includes Outlook metadata. Never use a byte tolerance.
+  // Match multisets, including repeated file names. Only Microsoft receives requests.
+  async function verifyFiles(graph,src,original,draft,strict=false) {
+    const forwarded=await files(graph,draft);
+    const wrong='Anlagen weichen ab. Nichts gesendet. Bitte Original und Entwurf prüfen.';
+    const same=(a,b)=>a.length===b.length && a.every((v,i)=>v===b[i]);
+    const names=xs=>xs.map(a=>a.name).sort();
+    if(!same(names(original),names(forwarded)) || (strict && !original.length)) halt(wrong);
+    const meta=xs=>xs.map(a=>JSON.stringify([a.name,a.size])).sort();
+    if(!strict && same(meta(original),meta(forwarded))) return;
+    const signatures=async (m,items)=>{
+      const values=[];
+      for(const a of items){
+        if(!a.id || a.type!=='#microsoft.graph.fileAttachment') halt('Dateianlagen nicht eindeutig prüfbar. Nichts gesendet. Bitte Entwurf prüfen.');
+        const digest=await graph('GET',path(m.id)+'/attachments/'+encodeURIComponent(a.id)+'/$value');
+        if(typeof digest!=='string' || !digest) throw Error('attachment');
+        values.push(JSON.stringify([a.name,digest]));
+      }
+      return values.sort();
+    };
+    const [a,b]=await Promise.all([signatures(src,original),signatures(draft,forwarded)]);
+    if(!same(a,b)) halt(wrong);
+  }
+
+  // A v4 reservation did not save its draft id before verification. Never
+  // create a replacement. Only offer a single direct, unchanged forward.
+  async function findDraft(graph,src,f,sender,target) {
+    const unclear='Kein eindeutiger Entwurf. Bitte „Entwürfe“ und „Gesendet“ prüfen. Kein erneuter Versand.';
+    if(!src.conversationId || !src.subject || !src.conversationIndex || !src.hasAttachments) halt(unclear+' (Original)');
+    const filter=encodeURIComponent("conversationId eq '"+src.conversationId.replaceAll("'","''")+"'");
+    const list=await graph('GET','/messages?$filter='+filter+'&$select=id,parentFolderId,isDraft&$top=3');
+    if(list['@odata.nextLink'] || !Array.isArray(list.value) || list.value.length!==2 ||
+       !list.value.some(x=>x.id===src.id)) halt(unclear+' (Verlauf)');
+    const candidate=list.value.find(x=>x.id && x.id!==src.id);
+    if(!candidate?.isDraft || candidate.parentFolderId!==f.drafts) halt(unclear+' (Ordner)');
+    const d=await graph('GET',path(candidate.id)+envelope);
+    if(!d.isDraft || d.id!==candidate.id || d.parentFolderId!==f.drafts || !d['@odata.etag'] ||
+       d.conversationId!==src.conversationId || !correctEnvelope(d,sender,target) ||
+       d.from?.emailAddress?.address?.trim().toLowerCase()!==sender ||
+       !/^(?:fw|fwd|wg):\s*/i.test(d.subject||'') ||
+       d.subject.replace(/^(?:fw|fwd|wg):\s*/i,'')!==src.subject ||
+       !d.conversationIndex) halt(unclear+' (Empfänger oder Betreff)');
+    const index=atob(src.conversationIndex), child=atob(d.conversationIndex);
+    if(index.length<22 || !child.startsWith(index) || child.length!==index.length+5) halt(unclear+' (Zuordnung)');
+    const created=Date.parse(d.createdDateTime), changed=Date.parse(d.lastModifiedDateTime);
+    if(!Number.isFinite(created) || !Number.isFinite(changed) || Math.abs(created-changed)>5000) halt(unclear+' (Änderungszeit)');
+    if(Date.now()-created<180000) halt('Die Weiterleitung wurde gerade begonnen. Prüfe den Status in drei Minuten erneut. Nichts erneut gesendet.');
+    await verifyFiles(graph,src,await files(graph,src),d,true);
+    return d;
+  }
+  async function diagnose(graph,f,restId,mid,sender,target) {
+    const m=await graph('GET',path(restId)+select+extended);
+    if(!m.id || !mid || m.internetMessageId!==mid || !m['@odata.etag']) throw Error('identity');
+    const state=stateOf(m);
+    if(state?.step==='reserved' || state?.step==='prepared') {
+      const match=await findDraft(graph,m,f,sender,target);
+      if(state.draft && (match.id!==state.draft || match['@odata.etag']!==state.tag)) halt('Entwurf wurde geändert. Nichts gesendet.');
+      return 'Entwurf, Empfänger und Dateiinhalte stimmen überein. Testmodus, nichts gesendet. (5)';
+    }
+    const count=(await files(graph,m)).length;
+    return 'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (5)';
   }
   async function checkSelected(graph,restId,mid) {
     const m=await graph('GET',path(restId)+select+extended);
@@ -117,39 +186,64 @@ const ReceiptMail = (() => {
         src=await load(srcId);
         guard(src);
         const actual=stateOf(src);
-        if(actual?.key!==value.key || actual.step!==value.step || actual.draft!==value.draft) throw Error('reservation');
+        if(actual?.key!==value.key || actual.step!==value.step || actual.draft!==value.draft || actual.tag!==value.tag) throw Error('reservation');
         state=actual;
       };
       const refresh = async () => {
         src=await load(srcId);guard(src);
         const previous=stateOf(src);
-        if(previous?.key!==state.key || previous.step!==state.step || previous.draft!==state.draft) throw Error('reservation');
+        if(previous?.key!==state.key || previous.step!==state.step || previous.draft!==state.draft || previous.tag!==state.tag) throw Error('reservation');
       };
       if(state?.step==='sent' && src.parentFolderId===f.archive && src.isRead===true) return ok('Diese E-Mail wurde bereits weitergeleitet und archiviert.');
-      if(state?.step==='reserved') return stop('Diese Nachricht wird bereits bearbeitet. Bei einer Unterbrechung „Entwürfe“ prüfen.');
-      if(!state) {
-        const attachments=await files(graph,src);
+      let resume;
+      if(state?.step==='reserved' || state?.step==='prepared') {
+        fail='Vorhandene Weiterleitung nicht eindeutig prüfbar. Kein erneuter Versand. Bitte „Entwürfe“ und „Gesendet“ prüfen.';
+        const d=await findDraft(graph,src,f,sender,target);
+        await refresh();
         current();
-        const key=crypto.randomUUID();
-        fail='Bearbeitung bereits gestartet oder Nachricht geändert. Bitte „Entwürfe“ und „Gesendet“ prüfen.';
-        await save({step:'reserved',key});
+        if(state.step==='reserved') {
+          // A separate click explicitly confirms the exact draft shown by this check.
+          await save({step:'prepared',key:state.key,draft:d.id,tag:d['@odata.etag']});
+          return stop('Entwurf und Anlagen geprüft. Zum einmaligen Senden dieses Entwurfs erneut auf „Buchhaltung“ klicken. Noch nicht gesendet.');
+        }
+        if(state.draft!==d.id || state.tag!==d['@odata.etag']) return stop('Der Entwurf hat sich geändert. Nichts gesendet. Bitte manuell prüfen.');
+        // One cross-device claim for this recovery. A conflict never retries a submission.
+        await graph('POST',path(srcId)+'/extensions',{'@odata.type':'microsoft.graph.openTypeExtension',
+          extensionName:extensionName+'.Resume',reservation:state.key});
+        await refresh();
+        current();
+        resume=d;
+      }
+      if(!state || resume) {
+        const attachments=resume?null:await files(graph,src);
+        current();
+        const key=resume?state.key:crypto.randomUUID();
+        if(!resume) {
+          fail='Bearbeitung bereits gestartet oder Nachricht geändert. Bitte „Entwürfe“ und „Gesendet“ prüfen.';
+          await save({step:'reserved',key});
+        }
         current();
         fail='Die Weiterleitung wurde nicht gesendet. Bitte „Entwürfe“ prüfen. Eine erneute automatische Sendung ist gesperrt.';
-        const draft=await graph('POST',path(srcId)+'/createForward',{
+        const draft=resume || await graph('POST',path(srcId)+'/createForward',{
           message:{toRecipients:[{emailAddress:{address:target}}]},comment:''
         });
         if(!draft.id || draft.id===srcId) throw Error('draft');
         const ready=await graph('GET',path(draft.id)+envelope);
         if(ready.id!==draft.id || !ready.isDraft || ready.parentFolderId!==f.drafts ||
            !correctEnvelope(ready,sender,target)) halt('Absender oder Empfänger im Entwurf weicht ab. Nichts gesendet. Bitte „Entwürfe“ prüfen.');
-        if(JSON.stringify(attachments)!==JSON.stringify(await files(graph,ready)))
-          halt('Anlagen im Entwurf weichen vom Original ab. Nichts gesendet. Bitte manuell prüfen.');
+        if(!ready['@odata.etag'] || (resume && ready['@odata.etag']!==resume['@odata.etag']))
+          halt('Entwurf geändert. Nichts gesendet. Bitte „Entwürfe“ prüfen.');
+        if(!resume) {
+          fail='Anlagen nicht vollständig prüfbar. Nichts gesendet. Bitte „Entwürfe“ prüfen.';
+          await verifyFiles(graph,src,attachments,ready);
+        }
         await refresh();
         current();
+        fail='Versand nicht gestartet. Status konnte nicht sicher gespeichert werden. Bitte „Entwürfe“ prüfen.';
         await save({step:'sending',key,draft:draft.id});
-        // Only the invocation that created this draft may submit it, exactly once.
+        // Only the creator or the exclusive recovery claim may submit this draft.
         const checked=await graph('GET',path(draft.id)+envelope);
-        if (checked.id!==draft.id || !checked.isDraft || !checked['@odata.etag'] ||
+        if (checked.id!==draft.id || !checked.isDraft || checked.parentFolderId!==f.drafts || !checked['@odata.etag'] ||
             checked['@odata.etag']!==ready['@odata.etag'] || !correctEnvelope(checked,sender,target))
           halt('Entwurf wurde geändert. Es wurde nichts gesendet. Bitte manuell prüfen.');
         current();
@@ -191,6 +285,6 @@ const ReceiptMail = (() => {
       return stop((e.safeText || (fail+(code?' ('+code+')':''))).slice(0,148));
     }
   }
-  return {client,folders,checkSelected,forward};
+  return {client,folders,checkSelected,diagnose,forward};
 })();
 if(typeof module!=='undefined' && module.exports) module.exports=ReceiptMail;

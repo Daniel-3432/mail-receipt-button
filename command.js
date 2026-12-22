@@ -80,22 +80,22 @@
       const {graph, target,slot} = await connect(box, sender);
       stage = 'Ordnerprüfung fehlgeschlagen.';
       const folders = await ReceiptMail.folders(graph);
-      if (release.version !== 4 || release.enabled !== true || !Array.isArray(release.accounts) || !release.accounts.includes(slot)) {
-        stage = 'Nachricht oder Anlagen nicht abrufbar.';
-        const count=await ReceiptMail.checkSelected(graph,restId,mid);
-        return await notify(item,'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (4)',false,true);
+      if (release.version !== 5 || release.enabled !== true || !Array.isArray(release.accounts) || !release.accounts.includes(slot)) {
+        stage = 'Nachricht oder Anlagen nicht abrufbar. Im Testmodus wurde nichts gesendet.';
+        const result=await ReceiptMail.diagnose(graph,folders,restId,mid,sender,target);
+        return await notify(item,result,false,true);
       }
       if (!stillSelected()) return await notify(item,'Die Auswahl wurde geändert. Nichts gesendet.',true);
       stage = 'Verarbeitung unterbrochen. Prüfe „Gesendet“ und „Entwürfe“ vor einer manuellen Weiterleitung.';
       const run = () => ReceiptMail.forward({graph,folders,restId,mid,sender,target,stillSelected});
       const result = navigator.locks?.request ?
         await navigator.locks.request('receipt-'+await digest(sender+'|'+restId),{ifAvailable:true},lock=>lock?run():null) : await run();
-      if (stillSelected()) await notify(item,result?.text || 'Die Nachricht wird bereits verarbeitet.',result?.error || false);
+      if (stillSelected()) await notify(item,result?.text || 'Die Nachricht wird bereits verarbeitet.',result?.error || false,true);
     } catch(e) {
-      const explanation = e.message === 'account' ? 'Dieses Postfach ist nicht freigegeben oder die Anmeldung passt nicht zur ausgewählten E-Mail.' :
-        e.message === 'naa' ? 'Diese Outlook-Version unterstützt die Firmenanmeldung für das Add-in nicht.' : stage;
+      const explanation = e.safeText || (e.message === 'account' ? 'Dieses Postfach ist nicht freigegeben oder die Anmeldung passt nicht zur ausgewählten E-Mail.' :
+        e.message === 'naa' ? 'Diese Outlook-Version unterstützt die Firmenanmeldung für das Add-in nicht.' : stage);
       const detail=[e.which,e.status,e.code && typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:null,e.message==='identity'?'ID':null].filter(Boolean).join(' ');
-      await notify(item,(explanation+' (4'+(detail?' · '+detail:'')+')').slice(0,148),true);
+      await notify(item,(explanation+' (5'+(detail?' · '+detail:'')+')').slice(0,148),true);
     } finally {busy=false;event.completed();}
   }
   window.forwardReceipt = forwardReceipt;
