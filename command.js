@@ -38,14 +38,18 @@
         normalize(mailbox.userProfile.emailAddress) !== sender) throw Error('account');
     return {graph,target};
   }
-  async function notify(item, message, error = false) {
+  async function notify(item, message, error = false, persistent = false) {
     if (!item?.notificationMessages) return;
     const value = error ? {type:'errorMessage', message} :
-      {type:'informationalMessage',icon:'Icon16',message,persistent:false};
+      {type:'informationalMessage',icon:'Icon16',message,persistent};
     await new Promise(resolve => {
       const t = setTimeout(resolve,1500);
       try {
-        item.notificationMessages.replaceAsync('receiptstatus',value,()=>{clearTimeout(t);resolve();});
+        item.notificationMessages.replaceAsync('receiptstatus',value,result=>{
+          if (!error && persistent && result?.status==='failed') {
+            item.notificationMessages.replaceAsync('receiptstatus',{type:'errorMessage', message},()=>{clearTimeout(t);resolve();});
+          } else {clearTimeout(t);resolve();}
+        });
       } catch { clearTimeout(t); resolve(); }
     });
   }
@@ -66,30 +70,31 @@
       const restId = box.convertToRestId(originalId, Office.MailboxEnums.RestVersion.v2_0);
       const mid = item.internetMessageId;
       const stillSelected = () => box.item?.itemId === originalId && normalize(box.userProfile.emailAddress) === sender;
-      const {graph, target} = await connect(box, sender);
-      stage = 'Ordnerprüfung fehlgeschlagen.';
-      const folders = await ReceiptMail.folders(graph);
       stage = 'Konfiguration nicht geladen.';
       const flag = await fetch(new URL('release.json', document.baseURI).href+'?v=' + Math.floor(Date.now()/30000),
         {cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:AbortSignal.timeout(10000)});
       if (!flag.ok) throw Object.assign(Error('release'),{status:flag.status});
       const release = await flag.json();
-      if (release.version !== 1 || release.enabled !== true) {
+      stage = 'Anmeldung fehlgeschlagen. Prüfe das Microsoft-365-Konto und die App-Berechtigungen.';
+      const {graph, target} = await connect(box, sender);
+      stage = 'Ordnerprüfung fehlgeschlagen.';
+      const folders = await ReceiptMail.folders(graph);
+      if (release.version !== 3 || release.enabled !== true) {
         stage = 'Nachricht oder Anlagen nicht abrufbar.';
         const count=await ReceiptMail.checkSelected(graph,restId,mid);
-        return await notify(item,'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (2)');
+        return await notify(item,'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (3)',false,true);
       }
-      if (!stillSelected()) return;
+      if (!stillSelected()) return await notify(item,'Die Auswahl wurde geändert. Nichts gesendet.',true);
       stage = 'Verarbeitung unterbrochen. Prüfe „Gesendet“ und „Entwürfe“ vor einer manuellen Weiterleitung.';
       const run = () => ReceiptMail.forward({graph,folders,restId,mid,sender,target,stillSelected});
       const result = navigator.locks?.request ?
         await navigator.locks.request('receipt-'+await digest(sender+'|'+restId),{ifAvailable:true},lock=>lock?run():null) : await run();
-      if (stillSelected() && result) await notify(item,result.text,result.error);
+      if (stillSelected()) await notify(item,result?.text || 'Die Nachricht wird bereits verarbeitet.',result?.error || false);
     } catch(e) {
       const explanation = e.message === 'account' ? 'Dieses Postfach ist nicht freigegeben oder die Anmeldung passt nicht zur ausgewählten E-Mail.' :
         e.message === 'naa' ? 'Diese Outlook-Version unterstützt die Firmenanmeldung für das Add-in nicht.' : stage;
       const detail=[e.which,e.status,e.code && typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:null,e.message==='identity'?'ID':null].filter(Boolean).join(' ');
-      await notify(item,(explanation+' (2'+(detail?' · '+detail:'')+')').slice(0,148),true);
+      await notify(item,(explanation+' (3'+(detail?' · '+detail:'')+')').slice(0,148),true);
     } finally {busy=false;event.completed();}
   }
   window.forwardReceipt = forwardReceipt;
