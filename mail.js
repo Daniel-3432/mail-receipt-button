@@ -148,44 +148,17 @@ const ReceiptMail = (() => {
     await verifyFiles(graph,src,await files(graph,src),d,true);
     return d;
   }
-  // In test mode only, surface validation outcomes without showing identifiers or mail contents.
-  async function diagnoseMatch(graph,m,f,sender,target) {
-    const filter=encodeURIComponent("conversationId eq '"+m.conversationId.replaceAll("'","''")+"'");
-    const list=await graph('GET','/messages?$filter='+filter+'&$select=id,parentFolderId,isDraft,internetMessageId,conversationIndex&$top=10');
-    const rows=list.value || [];
-    const originals=rows.filter(x=>x.internetMessageId===m.internetMessageId);
-    const drafts=rows.filter(x=>x.isDraft);
-    const info=['Verlauf '+rows.length,'Original '+originals.length,'ID '+Number(rows.some(x=>x.id===m.id)),'Entwurf '+drafts.length];
-    if(drafts.length===1) {
-      const d=await graph('GET',path(drafts[0].id)+envelope);
-      info.push('Ziel '+Number(correctEnvelope(d,sender,target)),'Ordner '+Number(d.parentFolderId===f.drafts));
-      const a=atob(m.conversationIndex||''),b=atob(d.conversationIndex||'');
-      info.push('Index '+[a.length,b.length,Number(b.startsWith(a))].join('/'));
-      info.push('Zeit '+Math.round(Math.abs(Date.parse(d.createdDateTime)-Date.parse(d.lastModifiedDateTime))/1000));
-      try{await verifyFiles(graph,m,await files(graph,m),d,true);info.push('Dateien OK');}
-      catch(e){info.push('Dateien '+(e.status||e.safeText?.slice(0,12)||'?'))}
-    }
-    return info.join(' · ');
-  }
   async function diagnose(graph,f,restId,mid,sender,target) {
     const m=await graph('GET',path(restId)+select+extended);
     if(!m.id || !mid || m.internetMessageId!==mid || !m['@odata.etag']) throw Error('identity');
     const state=stateOf(m);
     if(state?.step==='reserved' || state?.step==='prepared') {
-      let match;
-      try {match=await findDraft(graph,m,f,sender,target);}
-      catch(error) {
-        if(error.safeText && !error.safeText.startsWith('Anlagen weichen ab')) {
-          const info=await diagnoseMatch(graph,m,f,sender,target);
-          halt('Nur Test (5.1) · '+info);
-        }
-        throw error;
-      }
+      const match=await findDraft(graph,m,f,sender,target);
       if(state.draft && (match.id!==state.draft || match['@odata.etag']!==state.tag)) halt('Entwurf wurde geändert. Nichts gesendet.');
-      return 'Entwurf, Empfänger und Dateiinhalte stimmen überein. Testmodus, nichts gesendet. (5)';
+      return 'Entwurf, Empfänger und Dateiinhalte stimmen überein. Testmodus, nichts gesendet. (6)';
     }
     const count=(await files(graph,m)).length;
-    return 'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (5)';
+    return 'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (6)';
   }
   async function checkSelected(graph,restId,mid) {
     const m=await graph('GET',path(restId)+select+extended);
@@ -239,12 +212,13 @@ const ReceiptMail = (() => {
         const d=await findDraft(graph,src,f,sender,target);
         await refresh();
         current();
+        if(state.draft && (state.draft!==d.id || state.tag!==d['@odata.etag']))
+          return stop('Der Entwurf hat sich geändert. Nichts gesendet. Bitte manuell prüfen.');
         if(state.step==='reserved') {
           // A separate click explicitly confirms the exact draft shown by this check.
           await save({step:'prepared',key:state.key,draft:d.id,tag:d['@odata.etag']});
           return stop('Entwurf und Anlagen geprüft. Zum einmaligen Senden dieses Entwurfs erneut auf „Buchhaltung“ klicken. Noch nicht gesendet.');
         }
-        if(state.draft!==d.id || state.tag!==d['@odata.etag']) return stop('Der Entwurf hat sich geändert. Nichts gesendet. Bitte manuell prüfen.');
         // One cross-device claim for this recovery. A conflict never retries a submission.
         await graph('POST',path(srcId)+'/extensions',{'@odata.type':'microsoft.graph.openTypeExtension',
           extensionName:extensionName+'.Resume',reservation:state.key});
@@ -273,7 +247,13 @@ const ReceiptMail = (() => {
           halt('Entwurf geändert. Nichts gesendet. Bitte „Entwürfe“ prüfen.');
         if(!resume) {
           fail='Anlagen nicht vollständig prüfbar. Nichts gesendet. Bitte „Entwürfe“ prüfen.';
-          await verifyFiles(graph,src,attachments,ready);
+          try { await verifyFiles(graph,src,attachments,ready); }
+          catch (issue) {
+            // Keep the exact id and tag if a comparison is interrupted. Never recreate the draft.
+            await refresh();
+            await save({step:'reserved',key,draft:ready.id,tag:ready['@odata.etag']});
+            throw issue;
+          }
         }
         await refresh();
         current();

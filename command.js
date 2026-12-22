@@ -80,10 +80,11 @@
       const {graph, target,slot} = await connect(box, sender);
       stage = 'Ordnerprüfung fehlgeschlagen.';
       const folders = await ReceiptMail.folders(graph);
-      if (release.version !== 5 || release.enabled !== true || !Array.isArray(release.accounts) || !release.accounts.includes(slot)) {
+      if (release.version !== 6 || release.enabled !== true || !Array.isArray(release.accounts) || !release.accounts.includes(slot)) {
         stage = 'Nachricht oder Anlagen nicht abrufbar. Im Testmodus wurde nichts gesendet.';
         const result=await ReceiptMail.diagnose(graph,folders,restId,mid,sender,target);
-        return await notify(item,result,false,true);
+        // A paused command must always leave a visible notice on Outlook for Mac.
+        return await notify(item,result,true,true);
       }
       if (!stillSelected()) return await notify(item,'Die Auswahl wurde geändert. Nichts gesendet.',true);
       stage = 'Verarbeitung unterbrochen. Prüfe „Gesendet“ und „Entwürfe“ vor einer manuellen Weiterleitung.';
@@ -95,7 +96,7 @@
       const explanation = e.safeText || (e.message === 'account' ? 'Dieses Postfach ist nicht freigegeben oder die Anmeldung passt nicht zur ausgewählten E-Mail.' :
         e.message === 'naa' ? 'Diese Outlook-Version unterstützt die Firmenanmeldung für das Add-in nicht.' : stage);
       const detail=[e.which,e.status,e.code && typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:null,e.message==='identity'?'ID':null].filter(Boolean).join(' ');
-      await notify(item,(explanation+' (5.1'+(detail?' · '+detail:'')+')').slice(0,148),true);
+      await notify(item,(explanation+' (6'+(detail?' · '+detail:'')+')').slice(0,148),true);
     } finally {busy=false;event.completed();}
   }
   window.forwardReceipt = forwardReceipt;
