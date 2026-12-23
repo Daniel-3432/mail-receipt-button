@@ -96,8 +96,8 @@
       if(!boundAccount()) return await report('Postfach gewechselt. Nichts gesendet.');
       const [release,connection]=await Promise.all([releaseState(),connect(box,sender)]);
       const {graph,folders,target,slot}=connection;
-      if(release.version!==7 || release.enabled!==true || !Array.isArray(release.accounts) || !release.accounts.includes(slot)){
-        if(release.version===7 && release.enabled===false && release.diagnostics===true &&
+      if(release.version!==8 || release.enabled!==true || !Array.isArray(release.accounts) || !release.accounts.includes(slot)){
+        if(release.version===8 && release.enabled===false && release.diagnostics===true &&
             Array.isArray(release.accounts) && release.accounts.includes(slot)) {
           stage='Testmodus. Nachricht oder Anlagen nicht abrufbar. Nichts gesendet.';
           const result=await ReceiptMail.diagnose(graph,folders,restId,mid,sender,target);
@@ -106,7 +106,11 @@
         return await report('Diese Version oder dieses Postfach ist nicht aktiv. Nichts gesendet.');
       }
       stage='Vorgang unterbrochen. Bitte vor einer manuellen Weiterleitung „Gesendet“ und „Entwürfe“ prüfen.';
-      const result=await ReceiptMail.forward({graph,folders,restId,mid,sender,target,boundAccount});
+      const input={graph,folders,restId,mid,sender,target,boundAccount};
+      const currentItem=ReceiptMail.forward(input);
+      const recovery=ReceiptMail.recover(input).catch(()=>{});
+      const result=await currentItem;
+      await recovery;
       await report(result.text,result.error);
     } catch(e) {
       const explanation=e.safeText || (e.message==='account'?'Anmeldung und ausgewähltes Firmenkonto stimmen nicht überein. Nichts gesendet.':
@@ -115,7 +119,7 @@
         stage.startsWith('Konfiguration')?'Verbindung zu Microsoft fehlgeschlagen. Nichts gesendet.':stage);
       const detail=[e.which,e.status,typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:null,
         e.message==='identity'?'ID':null].filter(Boolean).join(' ');
-      await report((explanation+' (7'+(detail?' · '+detail:'')+')').slice(0,148));
+      await report((explanation+' (8'+(detail?' · '+detail:'')+')').slice(0,148));
     }
   }
   async function forwardReceipt(event) {
@@ -124,7 +128,7 @@
       const box=Office.context.mailbox;
       try{job=capture(box);}catch{return await notify(box.item,'Wähle eine einzelne, ungeschützte E-Mail aus. Nichts gesendet.',true);}
       if(job.sender.split('@')[0]==='info') return await notify(job.item,'Der Buchhaltungsbutton ist für dieses Konto noch nicht freigegeben. Nichts gesendet.',true);
-      token=JSON.stringify([job.sender,job.mid,job.restId]);
+      token=JSON.stringify([job.sender,job.mid]);
       const first=inFlight.get(token);
       if(first) {
         progress(job.item,'Für diese Mail läuft bereits ein Auftrag. Kein zweiter Versand.');
@@ -133,7 +137,7 @@
       }
       progress(job.item,lanes.has(job.sender)?
         'Übernommen. Diese Mail ist als Nächstes dran. Du kannst weiterarbeiten.':
-        'Übernommen. Du kannst zur nächsten Mail wechseln. Nach dem Versand wird diese Mail archiviert.');
+        'Übernommen. Du kannst zur nächsten Mail wechseln. Die Ablage startet nach der kurzen Vorprüfung.');
       const run=async()=>{
         if(!navigator.locks?.request) return execute(box,job);
         // Keep duplicate clicks out across function runtimes, and bound Graph concurrency.

@@ -13,7 +13,7 @@ const ReceiptMail = (() => {
   const stop = text => ({text,error:true});
   const uncertain = 'Versand noch nicht bestätigt. Ein weiterer Klick prüft nur den Status. Bitte nicht manuell doppelt senden.';
   const halt = text => {throw Object.assign(Error('stop'),{safeText:text});};
-  const folderNames=['archive','sentitems','drafts','outbox','deleteditems','junkemail'];
+  const folderNames=['inbox','archive','sentitems','drafts','outbox','deleteditems','junkemail'];
   const profileRoute='?$select=id,mail,userPrincipalName';
   const folderRoute=name=>'/mailFolders/'+name+'?$select=id';
   const transient=status=>[429,502,503,504].includes(status);
@@ -46,7 +46,7 @@ const ReceiptMail = (() => {
       if (body !== undefined) headers['Content-Type']='application/json';
       if (etag) headers['If-Match']=etag;
       const response=await fetch(base+'/me'+route,{
-        method,headers,body:body===undefined?undefined:JSON.stringify(body),...options,signal:AbortSignal.timeout(12000)
+        method,headers,body:body===undefined?undefined:JSON.stringify(body),...options,signal:AbortSignal.timeout(route.startsWith('/mailFolders/archive/messages?')?3000:12000)
       });
       if (!response.ok) {
         const problem=await response.json().catch(()=>({}));
@@ -69,9 +69,11 @@ const ReceiptMail = (() => {
     const graph=async(method,route,body,etag)=>{
       if (!/^(?:\?\$select=|\/messages\/|\/mailFolders\/)/.test(route) && !(method==='GET' && route.startsWith('/messages?$filter=conversationId%20eq%20'))) throw Error('route');
       // Only reads can retry. In particular never repeat a submission on a timeout.
+      // Optional recovery lookup must not stall normal forwarding or the next click.
+      if(method==='GET' && route.startsWith('/mailFolders/archive/messages?')) return send(method,route);
       return method==='GET'?readRetry(()=>send(method,route)):send(method,route,body,etag);
     };
-    // Fixed, read-only bootstrap. A single round trip instead of seven separate calls.
+    // Fixed, read-only bootstrap. A single round trip instead of eight separate calls.
     graph.bootstrap=async()=>{
       const routes=[profileRoute,...folderNames.map(folderRoute)];
       const requests=routes.map((r,i)=>({id:String(i+1),method:'GET',url:'/me'+r,headers:{Prefer:immutable}}));
@@ -237,14 +239,14 @@ const ReceiptMail = (() => {
     if(!m.id || !mid || m.internetMessageId!==mid || !m['@odata.etag']) throw Error('identity');
     const state=stateOf(m);
     const h=await history(graph,m,target);
-    if(h.existing || state?.step==='sent') return 'Testmodus · Weiterleitung erkannt. Status '+(state?.step||'ohne Markierung')+', Entwürfe '+h.drafts.length+'. Nichts gesendet. (7)';
+    if(h.existing || state?.step==='sent') return 'Testmodus · Weiterleitung erkannt. Status '+(state?.step||'ohne Markierung')+', Entwürfe '+h.drafts.length+'. Nichts gesendet. (8)';
     if(state?.step==='reserved' || state?.step==='prepared') {
       const match=await findDraft(graph,m,f,sender,target,h);
       if(state.draft && (match.id!==state.draft || match['@odata.etag']!==state.tag)) halt('Entwurf wurde geändert. Nichts gesendet.');
-      return 'Entwurf, Empfänger und Dateiinhalte stimmen überein. Testmodus, nichts gesendet. (7)';
+      return 'Entwurf, Empfänger und Dateiinhalte stimmen überein. Testmodus, nichts gesendet. (8)';
     }
     const count=(await files(graph,m)).length;
-    return 'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (7)';
+    return 'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (8)';
   }
   async function checkSelected(graph,restId,mid) {
     const m=await graph('GET',path(restId)+select+extended);
@@ -253,7 +255,122 @@ const ReceiptMail = (() => {
     const attachments=await files(graph,m);
     return attachments.length;
   }
-  async function forward({graph,folders:f,restId,mid,sender,target,boundAccount,sleep=pause}) {
+  // One fixed Outlook property. A pending value belongs to one item in this
+  // mailbox only. No local queue, message contents or credentials are stored.
+  const ticketId='String {d85cd2a7-2cb3-4b9b-a29f-fb2c1f5a0ec0} Name ReceiptPending';
+  const prefix='pending8|', grace=6*60*1000;
+  const ticketFields='?$select=id,parentFolderId,isRead,isDraft,internetMessageId,hasAttachments,conversationId,conversationIndex,changeKey,lastModifiedDateTime'+
+    '&$expand=singleValueExtendedProperties($filter='+encodeURIComponent("id eq '"+ticketId+"'")+')';
+  const ticketData=value=>[{id:ticketId,value}];
+  const ticketOf=m=>m.singleValueExtendedProperties?.find(p=>p.id?.toLowerCase()===ticketId.toLowerCase())?.value;
+  const getTicket=(graph,id)=>graph('GET',path(id)+ticketFields);
+  const sameOriginal=(m,t)=>m.id===t.id && m.internetMessageId===t.mid && m.isDraft===false;
+  const owns=(m,t)=>sameOriginal(m,t) && ticketOf(m)===t.value;
+  const routeIn=(folder,id)=>'/mailFolders/'+folder+path(id)+'/move';
+  function sentProof(sent,id,f,sender,target) {
+    return sent.id===id && sent.isDraft===false && sent.parentFolderId===f.sentitems &&
+      Boolean(sent.sentDateTime) && sent.from?.emailAddress?.address?.toLowerCase()===sender &&
+      correctEnvelope(sent,sender,target);
+  }
+  // Resolve the original immutable ID from the conversation. Some lookups by
+  // an old REST ID echo that ID even with the ImmutableId preference.
+  function stableId(src,review) {
+    const matches=review.list.value.filter(x=>x.id && x.isDraft===false &&
+      x.internetMessageId===src.internetMessageId && x.parentFolderId===src.parentFolderId &&
+      (!src.conversationIndex || x.conversationIndex===src.conversationIndex));
+    const exact=matches.find(x=>x.id===src.id);
+    return exact?.id || (matches.length===1 && src.conversationIndex && src.changeKey ? matches[0].id : null);
+  }
+  async function park(graph,f,src,review,t,current) {
+    const id=stableId(src,review);
+    if(!id || !src['@odata.etag']) halt('Posteingang nicht eindeutig. Nichts gesendet. Bitte die Mail noch einmal öffnen.');
+    if(id!==src.id) {
+      const byId=await graph('GET',path(id)+select+extended);
+      if(byId.id!==id || byId.changeKey!==src.changeKey || byId.internetMessageId!==src.internetMessageId ||
+         byId.parentFolderId!==f.inbox || byId.isDraft!==false || stateOf(byId) || !byId['@odata.etag']) throw Error('identity');
+      src=byId;
+    }
+    const value=prefix+Date.now()+'|'+crypto.randomUUID()+'|'+id;
+    current();
+    // Only the matching revision is eligible. Keep unfinished work unread.
+    const marked=await graph('PATCH',path(id),{isRead:false,singleValueExtendedProperties:ticketData(value)},src['@odata.etag']);
+    Object.assign(t,{id,mid:src.internetMessageId,value});
+    // A PATCH response may omit extended properties. Never move an item
+    // without first verifying its own recoverable ticket.
+    const queued=marked && owns(marked,t) && marked['@odata.etag'] ? marked : await getTicket(graph,id);
+    if(!owns(queued,t) || queued.parentFolderId!==f.inbox || queued.isRead!==false || !queued['@odata.etag']) throw Error('mark');
+    current();
+    await graph('POST',routeIn('inbox',id),{destinationId:f.archive},queued['@odata.etag']);
+    const archived=await getTicket(graph,id);
+    if(!owns(archived,t) || archived.parentFolderId!==f.archive || archived.isRead!==false) throw Error('archive');
+    return archived;
+  }
+  // Return only our own original, never a draft, copy or manually moved item.
+  async function settle(graph,f,t,confirmed,boundAccount) {
+    if(!boundAccount()) return false;
+    let m=await getTicket(graph,t.id);
+    if(!owns(m,t) || !m['@odata.etag']) return false;
+    if(confirmed && m.parentFolderId!==f.archive) return false;
+    if(!confirmed && m.parentFolderId===f.archive) {
+      if(!boundAccount()) return false;
+      await graph('POST',routeIn('archive',m.id),{destinationId:f.inbox},m['@odata.etag']);
+      m=await getTicket(graph,t.id);
+    }
+    if(!owns(m,t) || m.parentFolderId!==(confirmed?f.archive:f.inbox) || !m['@odata.etag'] || !boundAccount()) return false;
+    await graph('PATCH',path(m.id),{isRead:confirmed,singleValueExtendedProperties:ticketData('closed')},m['@odata.etag']);
+    const after=await getTicket(graph,t.id);
+    return sameOriginal(after,t) && after.parentFolderId===m.parentFolderId && after.isRead===confirmed &&
+      ticketOf(after)==='closed';
+  }
+  // Recover interrupted moves on a subsequent authorized click. This routine
+  // cannot create or send a forward. Ignore current, recent and unrelated mail.
+  function staleTicket(m,f) {
+    const value=ticketOf(m),parts=(value||'').split('|');
+    return m.parentFolderId===f.archive && m.isDraft===false && m.internetMessageId &&
+      Date.now()-Date.parse(m.lastModifiedDateTime)>grace && parts.length===4 &&
+      parts[0]==='pending8' && /^\d{13}$/.test(parts[1]) && Date.now()-Number(parts[1])>grace &&
+      /^[a-f0-9-]{36}$/.test(parts[2]) && parts[3]===m.id;
+  }
+  async function recover({graph,folders:f,mid,sender,target,boundAccount}) {
+    if(!f.inbox || !f.archive || !boundAccount()) return;
+    const filter="singleValueExtendedProperties/any(p:p/id eq '"+ticketId+"' and startswith(p/value,'"+prefix+"'))";
+    const list=await graph('GET','/mailFolders/archive/messages?$filter='+encodeURIComponent(filter)+
+      '&$select=id,parentFolderId,internetMessageId,isDraft,lastModifiedDateTime&$top=6');
+    const old=m=>m.isDraft===false && m.parentFolderId===f.archive && m.id && m.internetMessageId &&
+      m.internetMessageId!==mid && Date.now()-Date.parse(m.lastModifiedDateTime)>grace;
+    for(const row of (list.value||[]).filter(old).slice(0,3)) {
+      if(!boundAccount()) break;
+      try {
+        const m=await getTicket(graph,row.id);
+        const value=ticketOf(m);
+        if(!staleTicket(m,f) || row.id!==m.id || m.internetMessageId!==row.internetMessageId) continue;
+        const original=await graph('GET',path(m.id)+select+extended);
+        if(!old(original) || original.id!==m.id || original.internetMessageId!==m.internetMessageId ||
+          original.changeKey!==m.changeKey) continue;
+        const state=stateOf(original);
+        let confirmed=state?.step==='sent';
+        if(state?.step==='sending') {
+          try { confirmed=sentProof(await graph('GET',path(state.draft)+envelope),state.draft,f,sender,target); }
+          catch(e) { if(e.status!==404) throw e; }
+        }
+        await settle(graph,f,{id:m.id,mid:m.internetMessageId,value},confirmed,boundAccount);
+      } catch { /* Leave the pending property intact if the service is offline. */ }
+    }
+  }
+
+  async function forward(input) {
+    const {graph,folders:f,boundAccount}=input;
+    const t={};
+    const result=await processItem(input,t);
+    if(!t.id) return result;
+    // Every early return, including attachment mismatches and timeouts, lands here.
+    try {
+      if(await settle(graph,f,t,Boolean(t.confirmed),boundAccount))
+        return t.confirmed?ok('An die Buchhaltung weitergeleitet und archiviert.'):result;
+    } catch { /* An interrupted action stays identifiable in the mailbox. */ }
+    return stop('Ablage offen. Bitte Archiv, Posteingang und „Gesendet“ prüfen. Kein automatischer Neuversand.');
+  }
+  async function processItem({graph,folders:f,restId,mid,sender,target,boundAccount,sleep=pause},t) {
     let fail = 'Prüfung fehlgeschlagen. Es wurde keine Weiterleitung gestartet.';
     const current=()=>{if(!boundAccount()) halt('Das Geschäftskonto hat sich geändert. Nichts gesendet. Bitte „Entwürfe“ prüfen.');};
     try {
@@ -261,8 +378,9 @@ const ReceiptMail = (() => {
       current();
       const load = id=>graph('GET',path(id)+select+extended);
       let src=await load(restId);
-      const srcId=src.id;
+      let srcId=src.id;
       const guard = m => {
+        if(t.id && m.parentFolderId!==f.archive) halt('Das Original wurde verschoben. Bitte „Gesendet“ und „Entwürfe“ prüfen.');
         if(!srcId || m.id!==srcId || m.isDraft!==false || m.internetMessageId!==mid || !m.parentFolderId ||
            [f.drafts,f.sentitems,f.deleteditems,f.outbox,f.junkemail].includes(m.parentFolderId))
           halt('Bitte eine empfangene E-Mail aus einem regulären Ordner auswählen.');
@@ -293,6 +411,18 @@ const ReceiptMail = (() => {
         const previous=stateOf(src);
         if(previous?.key!==state.key || previous.step!==state.step || previous.draft!==state.draft || previous.tag!==state.tag) throw Error('reservation');
       };
+      if(src.parentFolderId===f.archive && (!state || state.step!=='sent' || !src.isRead)) {
+        const parked=await getTicket(graph,srcId);
+        if(ticketOf(parked)?.startsWith(prefix)) {
+          if(staleTicket(parked,f) && parked.internetMessageId===mid && parked.id===srcId && parked.changeKey===src.changeKey) {
+            Object.assign(t,{id:srcId,mid,value:ticketOf(parked),confirmed:state?.step==='sent'});
+            if(!['sent','sending'].includes(state?.step))
+              return stop('Unterbrochene Mail zurück im Posteingang. Bitte „Gesendet“ und „Entwürfe“ prüfen. Nichts erneut gesendet.');
+          } else if(!['sent','sending'].includes(state?.step)) {
+            return stop('Die Mail ist noch in Bearbeitung. Bitte „Gesendet“ und „Entwürfe“ prüfen. Kein neuer Versand.');
+          }
+        }
+      }
       if(state?.step==='sent' && src.parentFolderId===f.archive && src.isRead===true) return ok('Diese E-Mail wurde bereits weitergeleitet und archiviert.');
       let resume;
       if(state?.step==='reserved' || state?.step==='prepared') {
@@ -315,9 +445,18 @@ const ReceiptMail = (() => {
         resume=d;
       }
       if(!state || resume) {
-        const [attachments,review]=resume?[null,null]:await Promise.all([files(graph,src),history(graph,src,target)]);
+        const review=resume?null:await history(graph,src,target);
         if(review?.existing) return stop(duplicate);
         if(review?.drafts.length) return stop(draftNotice);
+        current();
+        if(!resume && f.inbox && f.inbox!==f.archive && src.parentFolderId===f.inbox) {
+          fail='Die frühe Archivierung konnte nicht bestätigt werden. Nichts gesendet. Bitte Posteingang und Archiv prüfen.';
+          src=await park(graph,f,src,review,t,current);
+          srcId=t.id;
+          guard(src);
+        }
+        fail='Anlagen nicht abrufbar. Nichts gesendet.';
+        const attachments=resume?null:await files(graph,src);
         current();
         const key=resume?state.key:crypto.randomUUID();
         if(!resume) {
@@ -378,18 +517,18 @@ const ReceiptMail = (() => {
           if(delay) await sleep(delay);
           try {
             const sent=await graph('GET',path(state.draft)+envelope);
-            if(sent.id===state.draft && sent.isDraft===false && sent.parentFolderId===f.sentitems &&
-               sent.sentDateTime && sent.from?.emailAddress?.address?.toLowerCase()===sender &&
-               correctEnvelope(sent,sender,target)) {confirmed=true;break;}
+            if(sentProof(sent,state.draft,f,sender,target)) {confirmed=true;break;}
           } catch(e) {if(e.status!==404) throw e;}
         }
         if(!confirmed) return stop(uncertain);
+        t.confirmed=true;
         fail='Weitergeleitet. Die Ablage ist noch offen. Nochmals klicken, um nur die Ablage zu wiederholen.';
         await refresh();
         await save({...state,step:'sent'});
       }
       fail='Bereits gesendet. Archivierung fehlgeschlagen. Erneut klicken, um nur die Ablage nachzuholen.';
       if(state.step!=='sent') throw Error('unconfirmed');
+      if(t.id) return ok('An die Buchhaltung weitergeleitet und archiviert.');
       if(src.isRead!==true) {
         if(!src['@odata.etag']) throw Error('missing tag');
         await graph('PATCH',path(srcId),{isRead:true},src['@odata.etag']);
@@ -406,6 +545,6 @@ const ReceiptMail = (() => {
       return stop((e.safeText || (fail+(code?' ('+code+')':''))).slice(0,148));
     }
   }
-  return {client,folders,checkSelected,diagnose,forward};
+  return {client,folders,checkSelected,diagnose,forward,recover};
 })();
 if(typeof module!=='undefined' && module.exports) module.exports=ReceiptMail;
