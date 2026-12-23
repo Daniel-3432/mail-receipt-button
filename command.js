@@ -32,19 +32,19 @@
     }
     if (!auth.accessToken || normalize(auth.account?.tenantId || auth.tenantId) !== tenant) throw Error('account');
     const graph = ReceiptMail.client(auth.accessToken);
-    const me = await graph('GET','?$select=id,mail,userPrincipalName');
+    const {me,folders}=await graph.bootstrap();
     const accountKey=await digest(normalize(me.id) + '|' + sender);
     if (normalize(me.mail || me.userPrincipalName) !== sender ||
         !users.has(accountKey) ||
         normalize(mailbox.userProfile.emailAddress) !== sender) throw Error('account');
-    return {graph,target,slot:[...users].indexOf(accountKey)+1};
+    return {graph,folders,target,slot:[...users].indexOf(accountKey)+1};
   }
   async function notify(item, message, error = false, persistent = false) {
     if (!item?.notificationMessages) return;
     const value = error ? {type:'errorMessage', message} :
       {type:'informationalMessage',icon:'Icon16',message,persistent};
     await new Promise(resolve => {
-      const t = setTimeout(resolve,1500);
+      const t = setTimeout(resolve,750);
       try {
         item.notificationMessages.replaceAsync('receiptstatus',value,result=>{
           if (!error && persistent && result?.status==='failed') {
@@ -54,52 +54,113 @@
       } catch { clearTimeout(t); resolve(); }
     });
   }
-  let busy = false;
-  async function forwardReceipt(event) {
-    if (busy) {event.completed();return;}
-    busy = true;
-    let item;
-    let stage = 'Anmeldung fehlgeschlagen. Prüfe das Microsoft-365-Konto und die App-Berechtigungen.';
-    try {
-      const box = Office.context.mailbox;
-      item = box.item;
-      const sender = normalize(box.userProfile.emailAddress);
-      const originalId = item?.itemId;
-      if (!originalId || item.itemType !== Office.MailboxEnums.ItemType.Message || item.itemClass !== 'IPM.Note') {
-        return await notify(item,'Wähle eine einzelne, ungeschützte E-Mail aus.',true);
-      }
-      const restId = box.convertToRestId(originalId, Office.MailboxEnums.RestVersion.v2_0);
-      const mid = item.internetMessageId;
-      const stillSelected = () => box.item?.itemId === originalId && normalize(box.userProfile.emailAddress) === sender;
-      stage = 'Konfiguration nicht geladen.';
-      const flag = await fetch(new URL('release.json', document.baseURI).href+'?v=' + Math.floor(Date.now()/30000),
-        {cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:AbortSignal.timeout(10000)});
-      if (!flag.ok) throw Object.assign(Error('release'),{status:flag.status});
-      const release = await flag.json();
-      stage = 'Anmeldung fehlgeschlagen. Prüfe das Microsoft-365-Konto und die App-Berechtigungen.';
-      const {graph, target,slot} = await connect(box, sender);
-      stage = 'Ordnerprüfung fehlgeschlagen.';
-      const folders = await ReceiptMail.folders(graph);
-      if (release.version !== 6 || release.enabled !== true || !Array.isArray(release.accounts) || !release.accounts.includes(slot)) {
-        stage = 'Nachricht oder Anlagen nicht abrufbar. Im Testmodus wurde nichts gesendet.';
-        const result=await ReceiptMail.diagnose(graph,folders,restId,mid,sender,target);
-        // A paused command must always leave a visible notice on Outlook for Mac.
-        return await notify(item,result,true,true);
-      }
-      if (!stillSelected()) return await notify(item,'Die Auswahl wurde geändert. Nichts gesendet.',true);
-      stage = 'Verarbeitung unterbrochen. Prüfe „Gesendet“ und „Entwürfe“ vor einer manuellen Weiterleitung.';
-      const run = () => ReceiptMail.forward({graph,folders,restId,mid,sender,target,stillSelected});
-      const result = navigator.locks?.request ?
-        await navigator.locks.request('receipt-'+await digest(sender+'|'+restId),{ifAvailable:true},lock=>lock?run():null) : await run();
-      if (stillSelected()) await notify(item,result?.text || 'Die Nachricht wird bereits verarbeitet.',result?.error || false,true);
-    } catch(e) {
-      const explanation = e.safeText || (e.message === 'account' ? 'Dieses Postfach ist nicht freigegeben oder die Anmeldung passt nicht zur ausgewählten E-Mail.' :
-        e.message === 'naa' ? 'Diese Outlook-Version unterstützt die Firmenanmeldung für das Add-in nicht.' : stage);
-      const detail=[e.which,e.status,e.code && typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:null,e.message==='identity'?'ID':null].filter(Boolean).join(' ');
-      await notify(item,(explanation+' (6'+(detail?' · '+detail:'')+')').slice(0,148),true);
-    } finally {busy=false;event.completed();}
+  // Bind the command to the original message before the first await. Selection
+  // is consulted later only for display. It must never choose the Graph target.
+  function capture(box) {
+    const item=box.item, originalId=item?.itemId, mid=item?.internetMessageId;
+    const sender=normalize(box.userProfile?.emailAddress);
+    if (!originalId || !mid || !sender || item.itemType!==Office.MailboxEnums.ItemType.Message ||
+        item.itemClass!=='IPM.Note') throw Error('item');
+    const restId=box.convertToRestId(originalId, Office.MailboxEnums.RestVersion.v2_0);
+    if(!restId) throw Error('item');
+    return Object.freeze({item,originalId,mid,sender,restId});
   }
-  window.forwardReceipt = forwardReceipt;
+  function progress(item,message) {
+    try {
+      item.notificationMessages.replaceAsync('receiptstatus',{type:'progressIndicator',message},()=>{});
+    } catch { /* The host also shows its own running indicator. */ }
+  }
+  async function releaseState(){
+    const url=new URL('release.json',document.baseURI).href+'?v='+Math.floor(Date.now()/30000);
+    const flag=await fetch(url,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',
+      redirect:'error',signal:AbortSignal.timeout(8000)});
+    if(!flag.ok) throw Object.assign(Error('release'),{status:flag.status});
+    return flag.json();
+  }
+  const inFlight=new Map();
+  const lanes=new Map();
+  function serial(sender,work) {
+    const previous=lanes.get(sender)||Promise.resolve();
+    const next=previous.catch(()=>{}).then(work);
+    lanes.set(sender,next);
+    return next.finally(()=>{if(lanes.get(sender)===next) lanes.delete(sender);});
+  }
+  async function execute(box,job) {
+    const {sender,restId,mid,item,originalId}=job;
+    const boundAccount=()=>normalize(box.userProfile?.emailAddress)===sender;
+    const visible=()=>{try{return boundAccount() && box.item?.itemId===originalId &&
+      box.item?.internetMessageId===mid;}catch{return false;}};
+    const report=(message,error=true)=>visible()?notify(item,message,error,true):Promise.resolve();
+    let stage='Konfiguration nicht geladen. Nichts gesendet.';
+    try {
+      if(!boundAccount()) return await report('Postfach gewechselt. Nichts gesendet.');
+      const [release,connection]=await Promise.all([releaseState(),connect(box,sender)]);
+      const {graph,folders,target,slot}=connection;
+      if(release.version!==7 || release.enabled!==true || !Array.isArray(release.accounts) || !release.accounts.includes(slot)){
+        if(release.version===7 && release.enabled===false && release.diagnostics===true &&
+            Array.isArray(release.accounts) && release.accounts.includes(slot)) {
+          stage='Testmodus. Nachricht oder Anlagen nicht abrufbar. Nichts gesendet.';
+          const result=await ReceiptMail.diagnose(graph,folders,restId,mid,sender,target);
+          return await report(result);
+        }
+        return await report('Diese Version oder dieses Postfach ist nicht aktiv. Nichts gesendet.');
+      }
+      stage='Vorgang unterbrochen. Bitte vor einer manuellen Weiterleitung „Gesendet“ und „Entwürfe“ prüfen.';
+      const result=await ReceiptMail.forward({graph,folders,restId,mid,sender,target,boundAccount});
+      await report(result.text,result.error);
+    } catch(e) {
+      const explanation=e.safeText || (e.message==='account'?'Anmeldung und ausgewähltes Firmenkonto stimmen nicht überein. Nichts gesendet.':
+        e.message==='naa'?'Diese Outlook-Version unterstützt die Firmenanmeldung nicht.':
+        e.message==='release'?stage:e.status===429?'Microsoft ist ausgelastet. Bitte den Status später prüfen.':
+        stage.startsWith('Konfiguration')?'Verbindung zu Microsoft fehlgeschlagen. Nichts gesendet.':stage);
+      const detail=[e.which,e.status,typeof e.code==='string' && /^[a-zA-Z0-9_]{1,34}$/.test(e.code)?e.code:null,
+        e.message==='identity'?'ID':null].filter(Boolean).join(' ');
+      await report((explanation+' (7'+(detail?' · '+detail:'')+')').slice(0,148));
+    }
+  }
+  async function forwardReceipt(event) {
+    let job,token,own;
+    try {
+      const box=Office.context.mailbox;
+      try{job=capture(box);}catch{return await notify(box.item,'Wähle eine einzelne, ungeschützte E-Mail aus. Nichts gesendet.',true);}
+      if(job.sender.split('@')[0]==='info') return await notify(job.item,'Der Buchhaltungsbutton ist für dieses Konto noch nicht freigegeben. Nichts gesendet.',true);
+      token=JSON.stringify([job.sender,job.mid,job.restId]);
+      const first=inFlight.get(token);
+      if(first) {
+        progress(job.item,'Für diese Mail läuft bereits ein Auftrag. Kein zweiter Versand.');
+        await first;
+        return;
+      }
+      progress(job.item,lanes.has(job.sender)?
+        'Übernommen. Diese Mail ist als Nächstes dran. Du kannst weiterarbeiten.':
+        'Übernommen. Du kannst zur nächsten Mail wechseln. Nach dem Versand wird diese Mail archiviert.');
+      const run=async()=>{
+        if(!navigator.locks?.request) return execute(box,job);
+        // Keep duplicate clicks out across function runtimes, and bound Graph concurrency.
+        const id=await digest(token), lane=await digest(job.sender);
+        return navigator.locks.request('receipt-'+id,{ifAvailable:true},async lock=>{
+          if(!lock) {
+            if(box.item?.itemId===job.originalId && normalize(box.userProfile?.emailAddress)===job.sender)
+              await notify(job.item,'Diese Mail wird schon bearbeitet. Kein zweiter Versand.',false,true);
+            return;
+          }
+          return navigator.locks.request('receipt-account-'+lane,{mode:'exclusive'},()=>execute(box,job));
+        });
+      };
+      own=serial(job.sender,run);
+      inFlight.set(token,own);
+      await own;
+    } catch {
+      const box=Office.context.mailbox;
+      if(job && box.item?.itemId===job.originalId && normalize(box.userProfile?.emailAddress)===job.sender)
+        await notify(job.item,'Status unklar. Bitte „Gesendet“ und „Entwürfe“ prüfen. Kein automatischer Neuversand.',true);
+    } finally {
+      if(own && inFlight.get(token)===own)inFlight.delete(token);
+      // Ending early can tear down the Outlook command runtime before Graph is done.
+      event.completed();
+    }
+  }
+  window.forwardReceipt=forwardReceipt;
   Office.onReady(()=>{});
   Office.actions.associate('forwardReceipt',forwardReceipt);
 })();

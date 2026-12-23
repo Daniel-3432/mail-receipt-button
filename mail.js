@@ -13,21 +13,45 @@ const ReceiptMail = (() => {
   const stop = text => ({text,error:true});
   const uncertain = 'Versand noch nicht bestätigt. Ein weiterer Klick prüft nur den Status. Bitte nicht manuell doppelt senden.';
   const halt = text => {throw Object.assign(Error('stop'),{safeText:text});};
+  const folderNames=['archive','sentitems','drafts','outbox','deleteditems','junkemail'];
+  const profileRoute='?$select=id,mail,userPrincipalName';
+  const folderRoute=name=>'/mailFolders/'+name+'?$select=id';
+  const transient=status=>[429,502,503,504].includes(status);
+  function retryDelay(raw,attempt) {
+    const seconds=Number(raw);
+    if(raw && !Number.isFinite(seconds)) {
+      const ms=Date.parse(raw)-Date.now();
+      if(Number.isFinite(ms)) return Math.max(250,ms);
+    }
+    return raw && seconds>0 ? Math.ceil(seconds*1000) : 400*(2**attempt);
+  }
+  async function readRetry(request) {
+    for(let i=0;;i++) {
+      try { return await request(); }
+      catch(e) {
+        if(i>=2 || !(transient(e.status)||e.name==='TimeoutError'||e.name==='TypeError')) throw e;
+        const wait=retryDelay(e.retryAfter,i);
+        if(wait>12000) throw e;
+        await pause(wait);
+      }
+    }
+  }
   function client(token) {
-    return async (method, route, body, etag) => {
-      if (!/^(?:\?\$select=|\/messages\/|\/mailFolders\/)/.test(route) && !(method==='GET' && route.startsWith('/messages?$filter=conversationId%20eq%20'))) throw Error('route');
+    const options={credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'};
+    const immutable='IdType="ImmutableId"';
+    const base='https://graph.microsoft.com/v1.0';
+    const send=async(method,route,body,etag)=>{
       const raw=method==='GET' && /^\/messages\/[^/?]+\/attachments\/[^/?]+\/\$value$/.test(route);
-      const headers = {Authorization:'Bearer '+token,Prefer:'IdType="ImmutableId"',Accept:raw?'*/*':'application/json'};
+      const headers = {Authorization:'Bearer '+token,Prefer:immutable,Accept:raw?'*/*':'application/json'};
       if (body !== undefined) headers['Content-Type']='application/json';
       if (etag) headers['If-Match']=etag;
-      const response=await fetch('https://graph.microsoft.com/v1.0/me'+route,{
-        method,headers,body:body===undefined?undefined:JSON.stringify(body),
-        credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(15000)
+      const response=await fetch(base+'/me'+route,{
+        method,headers,body:body===undefined?undefined:JSON.stringify(body),...options,signal:AbortSignal.timeout(12000)
       });
       if (!response.ok) {
         const problem=await response.json().catch(()=>({}));
         const code=String(problem?.error?.code||'').replace(/[^a-zA-Z0-9_]/g,'').slice(0,34);
-        throw Object.assign(Error('http'),{status:response.status,code});
+        throw Object.assign(Error('http'),{status:response.status,code,retryAfter:response.headers?.get?.('Retry-After')});
       }
       if (raw) {
         if(response.status!==200) throw Error('attachment');
@@ -42,15 +66,48 @@ const ReceiptMail = (() => {
       if (method==='PATCH' && response.status===204) return;
       return response.json();
     };
+    const graph=async(method,route,body,etag)=>{
+      if (!/^(?:\?\$select=|\/messages\/|\/mailFolders\/)/.test(route) && !(method==='GET' && route.startsWith('/messages?$filter=conversationId%20eq%20'))) throw Error('route');
+      // Only reads can retry. In particular never repeat a submission on a timeout.
+      return method==='GET'?readRetry(()=>send(method,route)):send(method,route,body,etag);
+    };
+    // Fixed, read-only bootstrap. A single round trip instead of seven separate calls.
+    graph.bootstrap=async()=>{
+      const routes=[profileRoute,...folderNames.map(folderRoute)];
+      const requests=routes.map((r,i)=>({id:String(i+1),method:'GET',url:'/me'+r,headers:{Prefer:immutable}}));
+      const batch=async()=>{
+        const r=await fetch(base+'/$batch',{...options,method:'POST',
+          headers:{Authorization:'Bearer '+token,'Content-Type':'application/json',Accept:'application/json'},
+          body:JSON.stringify({requests}),signal:AbortSignal.timeout(10000)});
+        if(!r.ok) throw Object.assign(Error('bootstrap'),{status:r.status,retryAfter:r.headers?.get?.('Retry-After')});
+        const data=await r.json();
+        if(!Array.isArray(data.responses)) throw Error('bootstrap');
+        const map=new Map(data.responses.map(row=>[row.id,row]));
+        const rows=requests.map(q=>map.get(q.id));
+        const bad=rows.find(row=>!row || row.status!==200 || !row.body?.id);
+        if(rows.some(row=>!row)||map.size!==routes.length||data.responses.length!==routes.length) throw Error('bootstrap');
+        if(bad) throw Object.assign(Error('bootstrap'),{status:bad.status,retryAfter:bad.headers?.['Retry-After']??bad.headers?.['retry-after']});
+        const f={};folderNames.forEach((name,i)=>{f[name]=rows[i+1].body.id});
+        if(new Set(Object.values(f)).size!==folderNames.length) throw Error('folder');
+        return {me:rows[0].body,folders:f};
+      };
+      try {return await readRetry(batch);}
+      catch(e) {
+        if(transient(e.status)||[401,403].includes(e.status)||e.message==='folder') throw e;
+        const me=await graph('GET',profileRoute);
+        return {me,folders:await folders(graph)};
+      }
+    };
+    return graph;
   }
   async function folders(graph) {
-    const names = ['archive','sentitems','drafts','outbox','deleteditems','junkemail'];
+    const names = folderNames;
     const result={};
     // Keep headroom under Exchange's limit of four in-flight requests per mailbox.
     for(let i=0;i<names.length;i+=2) {
       await Promise.all(names.slice(i,i+2).map(async name=>{
         try {
-          const f=await graph('GET','/mailFolders/'+name+'?$select=id');
+          const f=await graph('GET',folderRoute(name));
           if(!f.id) throw Error('folder');
           result[name]=f.id;
         }catch(e){ throw Object.assign(Error('folder'),{which:name,status:e.status,code:e.code}); }
@@ -89,8 +146,8 @@ const ReceiptMail = (() => {
   }
   // A Graph attachment size includes Outlook metadata. Never use a byte tolerance.
   // Match multisets, including repeated file names. Only Microsoft receives requests.
-  async function verifyFiles(graph,src,original,draft,strict=false) {
-    const forwarded=await files(graph,draft);
+  async function verifyFiles(graph,src,original,draft,strict=false,preloaded) {
+    const forwarded=preloaded??await files(graph,draft);
     const wrong='Anlagen weichen ab. Nichts gesendet. Bitte Original und Entwurf prüfen.';
     const same=(a,b)=>a.length===b.length && a.every((v,i)=>v===b[i]);
     const names=xs=>xs.map(a=>a.name).sort();
@@ -111,13 +168,40 @@ const ReceiptMail = (() => {
     if(!same(a,b)) halt(wrong);
   }
 
+  // A manual forward can coexist with an abandoned automatic draft. Check
+  // the existing conversation before creating or reopening anything.
+  async function history(graph,src,target) {
+    if(!src.conversationId || !target) halt('Verlauf nicht eindeutig. Nichts gesendet. Bitte „Gesendet“ und „Entwürfe“ prüfen.');
+    const filter=encodeURIComponent("conversationId eq '"+src.conversationId.replaceAll("'","''")+"'");
+    const list=await graph('GET','/messages?$filter='+filter+
+      '&$select=id,parentFolderId,isDraft,internetMessageId,conversationIndex,toRecipients,ccRecipients,bccRecipients&$top=50');
+    if(!Array.isArray(list.value) || list['@odata.nextLink']) halt('Verlauf nicht vollständig prüfbar. Nichts gesendet.');
+    const original=x=>x.id===src.id || (x.internetMessageId===src.internetMessageId && !x.isDraft);
+    if(!list.value.some(original)) halt('Original im Verlauf noch nicht bestätigt. Bitte später prüfen. Nichts gesendet.');
+    const related=list.value.filter(x=>{
+      if(original(x)) return false;
+      const addresses=[...(x.toRecipients||[]),...(x.ccRecipients||[]),...(x.bccRecipients||[])];
+      if(!addresses.some(r=>r.emailAddress?.address?.trim().toLowerCase()===target)) return false;
+      if(!src.conversationIndex || !x.conversationIndex) return true;
+      // Independent branches in long threads can contain different invoices.
+      try {
+        const a=atob(src.conversationIndex),b=atob(x.conversationIndex);
+        if(a.length>=22 && b.length>=22 && a.slice(0,22)===b.slice(0,22)) return b.startsWith(a);
+      }catch{}
+      return true;
+    });
+    return {list,existing:related.some(x=>x.isDraft!==true),drafts:related.filter(x=>x.isDraft)};
+  }
+  const duplicate='Es gibt schon eine Weiterleitung an die Buchhaltung. Nichts erneut gesendet. Bitte „Gesendet“ prüfen.';
+  const draftNotice='Es gibt schon einen Entwurf an die Buchhaltung. Nichts gesendet. Bitte „Entwürfe“ prüfen.';
   // A v4 reservation did not save its draft id before verification. Never
   // create a replacement. Only offer a single direct, unchanged forward.
-  async function findDraft(graph,src,f,sender,target) {
+  async function findDraft(graph,src,f,sender,target,previous) {
     const unclear='Kein eindeutiger Entwurf. Bitte „Entwürfe“ und „Gesendet“ prüfen. Kein erneuter Versand.';
     if(!src.conversationId || !src.subject || !src.conversationIndex || !src.hasAttachments) halt(unclear+' (Original)');
-    const filter=encodeURIComponent("conversationId eq '"+src.conversationId.replaceAll("'","''")+"'");
-    const list=await graph('GET','/messages?$filter='+filter+'&$select=id,parentFolderId,isDraft,internetMessageId,conversationIndex&$top=10');
+    const review=previous || await history(graph,src,target);
+    if(review.existing) halt(duplicate);
+    const list=review.list;
     if(list['@odata.nextLink'] || !Array.isArray(list.value) || list.value.length!==2)
       halt(unclear+' (Verlauf '+(list.value?.length??'?')+(list['@odata.nextLink']?'+':'')+')');
     const original=list.value.find(x=>x.isDraft===false && x.internetMessageId===src.internetMessageId &&
@@ -152,13 +236,15 @@ const ReceiptMail = (() => {
     const m=await graph('GET',path(restId)+select+extended);
     if(!m.id || !mid || m.internetMessageId!==mid || !m['@odata.etag']) throw Error('identity');
     const state=stateOf(m);
+    const h=await history(graph,m,target);
+    if(h.existing || state?.step==='sent') return 'Testmodus · Weiterleitung erkannt. Status '+(state?.step||'ohne Markierung')+', Entwürfe '+h.drafts.length+'. Nichts gesendet. (7)';
     if(state?.step==='reserved' || state?.step==='prepared') {
-      const match=await findDraft(graph,m,f,sender,target);
+      const match=await findDraft(graph,m,f,sender,target,h);
       if(state.draft && (match.id!==state.draft || match['@odata.etag']!==state.tag)) halt('Entwurf wurde geändert. Nichts gesendet.');
-      return 'Entwurf, Empfänger und Dateiinhalte stimmen überein. Testmodus, nichts gesendet. (6)';
+      return 'Entwurf, Empfänger und Dateiinhalte stimmen überein. Testmodus, nichts gesendet. (7)';
     }
     const count=(await files(graph,m)).length;
-    return 'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (6)';
+    return 'Konto, Archiv und E-Mail geprüft. Anlagen gefunden – '+count+'. Testmodus, nichts gesendet. (7)';
   }
   async function checkSelected(graph,restId,mid) {
     const m=await graph('GET',path(restId)+select+extended);
@@ -167,9 +253,9 @@ const ReceiptMail = (() => {
     const attachments=await files(graph,m);
     return attachments.length;
   }
-  async function forward({graph,folders:f,restId,mid,sender,target,stillSelected,sleep=pause}) {
+  async function forward({graph,folders:f,restId,mid,sender,target,boundAccount,sleep=pause}) {
     let fail = 'Prüfung fehlgeschlagen. Es wurde keine Weiterleitung gestartet.';
-    const current=()=>{if(!stillSelected()) halt('Die Auswahl hat sich geändert. Es wurde nichts gesendet. Gegebenenfalls den Entwurf prüfen.');};
+    const current=()=>{if(!boundAccount()) halt('Das Geschäftskonto hat sich geändert. Nichts gesendet. Bitte „Entwürfe“ prüfen.');};
     try {
       if(!restId || !mid || !sender || !target || sender===target) return stop('Die Originalnachricht ist nicht eindeutig. Keine Weiterleitung.');
       current();
@@ -183,7 +269,7 @@ const ReceiptMail = (() => {
       };
       guard(src);
       let state=stateOf(src);
-      const save = async value => {
+      const save = async (value,verifyDraft) => {
         const marker={ '@odata.type':'microsoft.graph.openTypeExtension',extensionName,
           receiptStatus:JSON.stringify(value) };
         if(!state) {
@@ -194,11 +280,13 @@ const ReceiptMail = (() => {
           if(value.key!==state.key) throw Error('reservation');
           await graph('PATCH',path(srcId)+'/extensions/'+extensionName,marker);
         }
-        src=await load(srcId);
+        const [fresh,checked]=await Promise.all([load(srcId),verifyDraft?graph('GET',path(verifyDraft)+envelope):null]);
+        src=fresh;
         guard(src);
         const actual=stateOf(src);
         if(actual?.key!==value.key || actual.step!==value.step || actual.draft!==value.draft || actual.tag!==value.tag) throw Error('reservation');
         state=actual;
+        return checked;
       };
       const refresh = async () => {
         src=await load(srcId);guard(src);
@@ -227,7 +315,9 @@ const ReceiptMail = (() => {
         resume=d;
       }
       if(!state || resume) {
-        const attachments=resume?null:await files(graph,src);
+        const [attachments,review]=resume?[null,null]:await Promise.all([files(graph,src),history(graph,src,target)]);
+        if(review?.existing) return stop(duplicate);
+        if(review?.drafts.length) return stop(draftNotice);
         current();
         const key=resume?state.key:crypto.randomUUID();
         if(!resume) {
@@ -240,14 +330,18 @@ const ReceiptMail = (() => {
           message:{toRecipients:[{emailAddress:{address:target}}]},comment:''
         });
         if(!draft.id || draft.id===srcId) throw Error('draft');
-        const ready=await graph('GET',path(draft.id)+envelope);
+        const [ready,copied]=await Promise.all([graph('GET',path(draft.id)+envelope),
+          !resume && attachments.length ? files(graph,{id:draft.id,hasAttachments:true}) : null]);
         if(ready.id!==draft.id || !ready.isDraft || ready.parentFolderId!==f.drafts ||
            !correctEnvelope(ready,sender,target)) halt('Absender oder Empfänger im Entwurf weicht ab. Nichts gesendet. Bitte „Entwürfe“ prüfen.');
         if(!ready['@odata.etag'] || (resume && ready['@odata.etag']!==resume['@odata.etag']))
           halt('Entwurf geändert. Nichts gesendet. Bitte „Entwürfe“ prüfen.');
         if(!resume) {
           fail='Anlagen nicht vollständig prüfbar. Nichts gesendet. Bitte „Entwürfe“ prüfen.';
-          try { await verifyFiles(graph,src,attachments,ready); }
+          try {
+            if(copied && ready.hasAttachments!==true) halt('Anlagen nicht bestätigt. Bitte „Entwürfe“ prüfen.');
+            await verifyFiles(graph,src,attachments,ready,false,copied);
+          }
           catch (issue) {
             // Keep the exact id and tag if a comparison is interrupted. Never recreate the draft.
             await refresh();
@@ -255,18 +349,27 @@ const ReceiptMail = (() => {
             throw issue;
           }
         }
-        await refresh();
+        // Recheck manual forwards immediately before the single submission.
+        const [,latest]=await Promise.all([refresh(),history(graph,src,target)]);
+        if(latest.existing) return stop(duplicate);
+        if(latest.drafts.some(d=>d.id!==draft.id)) return stop(draftNotice);
         current();
         fail='Versand nicht gestartet. Status konnte nicht sicher gespeichert werden. Bitte „Entwürfe“ prüfen.';
-        await save({step:'sending',key,draft:draft.id});
+        const checked=await save({step:'sending',key,draft:draft.id},draft.id);
         // Only the creator or the exclusive recovery claim may submit this draft.
-        const checked=await graph('GET',path(draft.id)+envelope);
         if (checked.id!==draft.id || !checked.isDraft || checked.parentFolderId!==f.drafts || !checked['@odata.etag'] ||
             checked['@odata.etag']!==ready['@odata.etag'] || !correctEnvelope(checked,sender,target))
           halt('Entwurf wurde geändert. Es wurde nichts gesendet. Bitte manuell prüfen.');
         current();
         fail=uncertain;
-        await graph('POST',path(draft.id)+'/send',undefined,checked['@odata.etag']);
+        try {
+          await graph('POST',path(draft.id)+'/send',undefined,checked['@odata.etag']);
+        } catch(e) {
+          // A lost response does not imply failure. Check the same immutable
+          // ID below without ever submitting a second time.
+          if(e.status && !transient(e.status) && ![408,500].includes(e.status)) throw e;
+          if(e.status===429) throw e;
+        }
       }
       fail=uncertain;
       if(state.step==='sending') {
